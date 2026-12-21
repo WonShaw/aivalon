@@ -7,7 +7,7 @@ import { guessLabel, guessOptions, guessTeam, type Guess } from '../guesses.ts';
 import type { SeatPick } from './ActionPanel.tsx';
 import { PixelArt, PixelAvatar, PixelFrames } from './PixelAvatar.tsx';
 import { TableTop } from './TableTop.tsx';
-import { BANNER, CROWN, FLAG_EVIL, FLAG_GOOD, TOWER, VOTE_SHIELD, VOTE_SWORD, WAGON, torch, type TableMood } from '../sprites.ts';
+import { BANNER, CROWN, FLAG_GOOD, SMOKE, TOWER, TOWER_RUINED, VOTE_SHIELD, VOTE_SWORD, WAGON, torch, type TableMood } from '../sprites.ts';
 import { avatarOf } from '../../shared/avatars.ts';
 
 interface Props {
@@ -111,10 +111,22 @@ export function RoundTable({ setup, players, board, acting, speaking, viewer, ro
                     : 'mission';
                 return (
                   <div key={i} className={cls} title={r ? `第 ${i + 1} 个任务：失败票 ${r.fails} 张` : `第 ${i + 1} 个任务：需要 ${size} 人`}>
-                    <PixelArt sprite={TOWER} />
-                    {r && (
+                    {r && !r.success ? (
+                      <>
+                        <span className="mission-ruin">
+                          <PixelFrames frames={TOWER_RUINED} className="animate" />
+                        </span>
+                        <span className="mission-smoke">
+                          <PixelArt sprite={SMOKE} />
+                          <PixelArt sprite={SMOKE} />
+                        </span>
+                      </>
+                    ) : (
+                      <PixelArt sprite={TOWER} />
+                    )}
+                    {r?.success && (
                       <span className="mission-flag">
-                        <PixelArt sprite={r.success ? FLAG_GOOD : FLAG_EVIL} />
+                        <PixelFrames frames={FLAG_GOOD} className="animate" />
                       </span>
                     )}
                     <span className="mission-size">{size}</span>

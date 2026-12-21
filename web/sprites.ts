@@ -1,4 +1,4 @@
-// 圆桌上用到的像素图：队长的金冠、队员的旗、投票牌、任务据点、旗子、马车。画法和头像一样（shared/avatars.ts）：
+// 圆桌上用到的像素图：队长的金冠、队员的旗、投票牌、任务据点（成功插旗、失败成废墟）、马车。画法和头像一样（shared/avatars.ts）：
 // 每个字符一个像素，按调色板上色，"." 透明。多帧的用来做简单的帧动画
 import { BASE_PALETTE } from '../shared/avatars.ts';
 
@@ -152,11 +152,41 @@ export const TOWER = sprite({ a: '#a3abb5', A: '#6b737c', d: '#3a2a1a' }, [
   '................',
 ]);
 
-// 任务结束后插在塔顶的旗：成功蓝旗，失败红旗
-const flag = (color: string) =>
-  sprite({ f: color, p: '#5a3a1a' }, ['pff...', 'pffff.', 'pfffff', 'pffff.', 'pff...', 'p.....', 'p.....', 'p.....']);
-export const FLAG_GOOD = flag('#4f8cff');
-export const FLAG_EVIL = flag('#ef5a5a');
+// 任务失败：塔被攻破，塔顶塌了半边，断口和窗里烧着火，墙上裂开。两帧，火苗交替跳动
+const RUIN_PALETTE = { a: '#8a8178', A: '#4e4640', d: '#3a2a1a', f: '#ff9a3c', F: '#e0452f', y: '#ffd76a' };
+const ruin = (fire: [string, string, string], win: [string, string, string]) =>
+  sprite(RUIN_PALETTE, [
+    '................',
+    `..kkk......${fire[0]}....`,
+    `..kak.kkk${fire[1]}....`,
+    `..kakkkaak${fire[2]}....`,
+    '..kaaaaaaak.kk..',
+    '..kAAAAAAAAkAk..',
+    '...kaaaaaakak...',
+    `...kaaa${win[0]}aaak...`,
+    `...kaaa${win[1]}aaak...`,
+    '...kakaaaaaak...',
+    '...kAakaaaaAk...',
+    `...kaka${win[2]}aaak...`,
+    '...kaakddkaak...',
+    '...kaakddkaakAAk',
+    '..kkkkkkkkkkkkkk',
+    '................',
+  ]);
+export const TOWER_RUINED: Sprite[] = [
+  ruin(['.', '.Ff', 'fy'], ['yf', 'FF', 'fF']),
+  ruin(['F', '.fF', 'yf'], ['fy', 'fF', 'Ff']),
+];
+
+// 废墟上冒的烟
+export const SMOKE = sprite({ a: '#6f6a64', A: '#8d8a84' }, ['.aa..', 'aAAa.', 'aAAAa', '.aAa.']);
+
+// 任务成功：塔顶升起蓝旗，两帧迎风飘动
+const FLAG_PALETTE = { f: '#4f8cff', F: '#9cc2ff', p: '#5a3a1a' };
+export const FLAG_GOOD: Sprite[] = [
+  sprite(FLAG_PALETTE, ['pff...', 'pfFff.', 'pffFff', 'pffff.', 'pff...', 'p.....', 'p.....', 'p.....']),
+  sprite(FLAG_PALETTE, ['pf....', 'pfff..', 'pfFfff', 'pffFff', 'pfff..', 'p.....', 'p.....', 'p.....']),
+];
 
 // 出征的马车：两帧，车轮和马腿交替
 const WAGON_PALETTE = { W: '#c9c2ad', c: '#8a5a2b', C: '#5a3a1a', h: '#a0683a', H: '#4a2c14', a: '#c9a36a', A: '#5a3a1a' };
