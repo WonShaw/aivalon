@@ -23,8 +23,8 @@ import {
   AI_MODELS,
   DEFAULT_AI_CONFIG,
   EFFORT_NAME,
+  currentAIConfig,
   describeAIConfig,
-  isAIConfig,
   type AIConfig,
   type AIModel,
 } from '../shared/ai.ts';
@@ -59,8 +59,8 @@ function loadForm(): LobbyForm {
     const form = { ...DEFAULT_FORM, ...JSON.parse(localStorage.getItem(FORM_KEY) ?? '{}') };
     // 早期保存的表单没有人数
     if (!PLAYER_COUNTS.includes(form.options.players)) form.options = { ...form.options, players: 8 };
-    // 早期保存的表单没有 AI 配置；保存过的模型下架了也换回默认
-    if (!isAIConfig(form.ai)) form.ai = DEFAULT_AI_CONFIG;
+    // 早期保存的表单没有 AI 配置；保存过的模型换代了就用同系列的新版本
+    form.ai = currentAIConfig(form.ai);
     // 早期的默认名字"我"之类容易让 AI 误解，换成默认名
     form.humans = form.humans.map((h: HumanSeatRequest, i: number) =>
       h.name.trim() && validateHumanNames([h.name]) ? { ...h, name: defaultHumanName(i) } : h,

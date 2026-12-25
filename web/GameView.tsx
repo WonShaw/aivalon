@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { describeAIConfig } from '../shared/ai.ts';
+import { currentAIConfig, describeAIConfig } from '../shared/ai.ts';
 import { avatarOf } from '../shared/avatars.ts';
 import { seesEverything, type CreateGameResponse, type GameStatus } from '../shared/types.ts';
 import { api, createGame, loadRequest } from './client.ts';
@@ -93,17 +93,18 @@ export function GameView({ gameId, token, onBack, onCreated }: Props) {
   const humanNames = players.filter((p) => p.kind === 'human').map((p) => p.name);
   const setup = summary?.setup ?? [];
 
-  // 用相同的配置再开一局：同样的身份配置、AI 配置和人类玩家（座位重新随机）。
+  // 用相同的配置再开一局：同样的身份配置、AI 配置（模型换代了就用同系列的新版本）和人类玩家（座位重新随机）。
   // 人类选的身份只有创建者的浏览器记得，其他人点"再来一局"时身份改为随机
   const playAgain = async () => {
     setRestarting(true);
     try {
       const saved = loadRequest(gameId);
+      const ai = currentAIConfig(saved?.ai ?? summary?.ai);
       const req = saved
-        ? { ...saved, ai: saved.ai ?? summary?.ai }
+        ? { ...saved, ai }
         : {
             setup,
-            ai: summary?.ai,
+            ai,
             humans: players.filter((p) => p.kind === 'human').map((p) => ({ name: p.name, role: 'random' as const, avatar: avatarOf(p) })),
           };
       onCreated(await createGame(req));
