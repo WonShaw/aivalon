@@ -50,6 +50,8 @@ const MAX_CALL_RETRIES = 3; // 调用出错（网络、限流等）时最多重�
 // 有人类玩家时，任务结算至少等这么久，避免从结果出来的快慢推断队伍里有没有邪恶方
 const MISSION_MIN_MS = Number(process.env.AIVALON_MISSION_MIN_MS ?? 8000);
 const MISSION_JITTER_MS = MISSION_MIN_MS / 2;
+// 不属于主流程的事件（思考、调用统计、调试问答），继续对局时重走流程用不到
+const SIDE_EVENTS = new Set<GameEvent['type']>(['thought', 'ai_usage', 'ai_error', 'debug_ask', 'debug_answer']);
 
 class GameAborted extends Error {}
 class EarlyAssassination extends Error {} // 刺客发起了提前刺杀，当前的组队和任务作废
@@ -79,6 +81,10 @@ export class Game {
   // 调试提问：每个 AI 当前的调试会话，以及 fork 时它在游戏里已经调用过几次（之后又行动过就重新 fork）
   private readonly debugThreads: Record<number, { sessionId: string; calls: number }> = {};
   private readonly debugPending = new Set<number>(); // 正在回答调试提问的 AI
+  // 继续对局时，中断前主流程产生的事件按顺序排在这里：主流程从头重走一遍，走到的步骤直接用记录里的结果，
+  // 不重新询问，也不重复记录；用完就到了断点，接着往下打
+  private replay: GameEvent[] = [];
+  private resumedAt = -1; // 继续对局那一刻的事件数
 
   // 调用前需要先用 validateSetup 校验配置；人类的身份偏好无法满足时抛出错误
   static create(store: GameStore, req: CreateGameRequest): Game {
@@ -117,6 +123,7 @@ export class Game {
       roles,
       firstLeader: 1 + Math.floor(Math.random() * n),
       sessions: Object.fromEntries(players.filter((p) => p.kind === 'ai').map((p) => [p.seat, null])),
+      cursors: Object.fromEntries(players.filter((p) => p.kind === 'ai').map((p) => [p.seat, 0])),
       humanTokens,
       ai: req.ai ?? DEFAULT_AI_CONFIG,
     };
@@ -138,11 +145,11 @@ export class Game {
     return game;
   }
 
-  // 进程重启后，没跑完的对局和赛后交流都无法继续：对局标记为中止，赛后交流补上结束事件并标记为结束
+  // 进程重启后收尾：没打完的对局标记为中断，等玩家来继续（resume）；没跑完的赛后交流补上结束事件并标记为结束
   static recoverInterrupted(store: GameStore): void {
     for (const record of store.listRecords()) {
       if (record.status === 'running') {
-        record.status = 'aborted';
+        record.status = 'interrupted';
         store.saveRecord(record);
       }
       if (record.postgame === 'running') {
@@ -257,6 +264,8 @@ export class Game {
   // 记下提前刺杀并取消其他人类玩家还没完成的请求；正在思考的 AI 不打断，等它们做完（结果作废）再结算
   private declareEarly(seat: number): void {
     this.earlySeat = seat;
+    this.record.earlySeat = seat;
+    this.store.saveRecord(this.record);
     for (const [s, pending] of this.pendingHumans) {
       this.broadcast({ kind: 'request_done', seat: s, id: pending.request.id });
       pending.reject(new EarlyAssassination());
@@ -271,6 +280,15 @@ export class Game {
   }
 
   private emit(body: GameEventBody, visibility: Visibility): GameEvent {
+    const past = this.replay.shift();
+    if (past) {
+      if (past.type !== body.type) throw new Error(`对局记录和流程对不上：第 ${past.seq} 条是 ${past.type}，应该是 ${body.type}`);
+      return past;
+    }
+    if (this.record.submitted && (body.type === 'team_vote' || body.type === 'mission_cards')) {
+      delete this.record.submitted;
+      this.store.saveRecord(this.record);
+    }
     const event = { ...body, seq: this.events.length + 1, ts: Date.now(), visibility } as GameEvent;
     this.events.push(event);
     this.store.appendEvent(this.id, event);
@@ -289,7 +307,8 @@ export class Game {
     return e.visibility.kind === 'public' || (e.visibility.kind === 'players' && e.visibility.seats.includes(seat));
   }
 
-  // 该 AI 上次行动之后、它能看到的新事件，渲染成文本
+  // 该 AI 上次行动之后、它能看到的新事件，渲染成文本。看到哪里等它答完再存盘（见 askAI），
+  // 中途停服的话，继续对局时会把这些事件重新发给它
   private pendingFor(seat: number): string {
     const ctx = {
       viewer: seat,
@@ -300,8 +319,6 @@ export class Game {
       .map((e) => renderEvent(e, ctx))
       .filter((t): t is string => t !== null);
     this.cursors[seat] = this.events.length;
-    this.record.cursors = { ...this.cursors };
-    this.store.saveRecord(this.record);
     return lines.join('\n\n');
   }
 
@@ -327,6 +344,9 @@ export class Game {
     fallback: () => ActionSubmission,
     extra: Partial<HumanRequest> = {},
   ): Promise<ActionSubmission> {
+    const past = this.recorded(seat, action);
+    if (past) return past;
+    this.checkAborted();
     const task = this.isHuman(seat)
       ? this.askHuman(seat, action, ctx, validate, extra)
       : this.askAI(seat, action, ctx, validate, fallback);
@@ -335,10 +355,34 @@ export class Game {
       const out = await task;
       if (this.isEarlyAssassination(seat, action, out)) this.declareEarly(seat);
       this.checkAborted(); // 等待期间刺客发起了提前刺杀，这次的结果作废
+      if (action === 'vote' || action === 'mission') {
+        this.record.submitted = { ...this.record.submitted, [seat]: out };
+        this.store.saveRecord(this.record);
+      }
       return out;
     } finally {
       this.inflight.delete(task);
     }
+  }
+
+  // 继续对局时取出这一步当时的结果；返回 null 表示中断前还没做完，照常询问
+  private recorded(seat: number, action: ActionType): ActionSubmission | null {
+    const [e, next] = this.replay;
+    if (!e) {
+      const saved = this.record.submitted?.[seat];
+      return saved?.action === action ? saved : null;
+    }
+    if (action === 'vote' && e.type === 'team_vote') return { action, vote: e.votes[seat] };
+    if (action === 'mission' && e.type === 'mission_cards') return { action, mission_card: e.cards[seat] };
+    if ((action === 'speak' || action === 'evil_discuss') && e.type === 'speech' && e.seat === seat) return { action, speech: e.text };
+    if (action === 'propose' || action === 'final_team') {
+      // 提名前面有一条发言（最终提名时可以没有）
+      const speech = e.type === 'speech' ? e.text : undefined;
+      const proposed = e.type === 'speech' ? next : e;
+      if (proposed?.type === 'team_proposed' && proposed.leader === seat) return { action, speech, team: proposed.team };
+    }
+    this.checkAborted(); // 中断前刺客已经发起了提前刺杀：离开组队和任务，进入刺杀阶段
+    throw new Error(`对局记录和流程对不上：第 ${e.seq} 条是 ${e.type}，这一步是 ${seat}号 ${action}`);
   }
 
   private async askHuman(
@@ -348,7 +392,6 @@ export class Game {
     validate: Validator,
     extra: Partial<HumanRequest>,
   ): Promise<ActionSubmission> {
-    this.checkAborted();
     const request: HumanRequest = { id: randomUUID(), seat, action, ...ctx, ...extra };
     if (this.canAssassinateEarly(seat)) request.canAssassinate = true;
     this.setActing(seat, action, true);
@@ -364,14 +407,15 @@ export class Game {
     }
   }
 
-  private async callAI(seat: number, action: ActionType, prompt: string): Promise<ActResult> {
+  // again：这个 AI 可能已经收到过同样的请求（中断时正在进行的那次），和出错重试一样要说明是重新提交
+  private async callAI(seat: number, action: ActionType, prompt: string, again: boolean): Promise<ActResult> {
     for (let attempt = 0; ; attempt++) {
       this.checkAborted();
       await this.waitWhilePaused();
       this.checkAborted();
       this.setActing(seat, action, true);
       try {
-        const text = attempt === 0 ? prompt : `【裁判】（上一次请求意外中断，请重新提交。）\n\n${prompt}`;
+        const text = attempt === 0 && !again ? prompt : `【裁判】（上一次请求意外中断，请重新提交。）\n\n${prompt}`;
         return await this.ais[seat].act(text, action, this.abortController.signal);
       } catch (err) {
         this.checkAborted();
@@ -392,11 +436,14 @@ export class Game {
     validate: Validator,
     fallback: () => ActionSubmission,
   ): Promise<ActionSubmission> {
+    const again = this.events.length === this.resumedAt; // 继续之后还没有新事件，说明这就是中断时没做完的那一步
     const pending = this.pendingFor(seat);
     let prompt = [pending, actionInstruction(action, ctx, this.canAssassinateEarly(seat))].filter(Boolean).join('\n\n');
 
     for (let i = 0; i <= MAX_INVALID_RETRIES; i++) {
-      const res = await this.callAI(seat, action, prompt);
+      const res = await this.callAI(seat, action, prompt, again && i === 0);
+      this.record.cursors = { ...this.record.cursors, [seat]: this.cursors[seat] };
+      this.store.saveRecord(this.record);
       this.emit(
         {
           type: 'ai_usage',
@@ -541,6 +588,15 @@ export class Game {
     }
   }
 
+  // 继续一局因为服务停掉而中断的对局。重走流程时不调用模型、也不等待，会一口气走到断点
+  async resume(): Promise<void> {
+    this.replay = this.events.filter((e) => !SIDE_EVENTS.has(e.type));
+    this.resumedAt = this.events.length;
+    this.earlySeat = this.record.earlySeat ?? null;
+    this.setStatus('running');
+    await this.run();
+  }
+
   private async play(): Promise<Team> {
     const { roles, players, firstLeader, setup } = this.record;
 
@@ -642,7 +698,7 @@ export class Game {
   private async runMission(mission: number, team: number[]): Promise<boolean> {
     const { roles } = this.record;
     const ctx: ActionContext = { mission, team };
-    const minDelay = this.hasHumans
+    const minDelay = this.hasHumans && !this.replay.length
       ? new Promise((r) => setTimeout(r, MISSION_MIN_MS + Math.random() * MISSION_JITTER_MS))
       : Promise.resolve();
 

@@ -28,6 +28,8 @@ export const api = {
     request<{ ok: true }>(`/api/games/${id}/pause`, { method: 'POST', body: JSON.stringify({ token, paused }) }),
   debugAsk: (id: string, seat: number, question: string, token?: string) =>
     request<{ ok: true }>(`/api/games/${id}/ask`, { method: 'POST', body: JSON.stringify({ token, seat, question }) }),
+  resume: (id: string, token?: string) =>
+    request<{ ok: true }>(`/api/games/${id}/resume`, { method: 'POST', body: JSON.stringify({ token }) }),
   stop: (id: string, token?: string) =>
     request<{ ok: true }>(`/api/games/${id}/stop`, { method: 'POST', body: JSON.stringify({ token }) }),
 };

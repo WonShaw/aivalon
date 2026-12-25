@@ -26,7 +26,7 @@ const WEB_DIST = join(import.meta.dirname, '..', 'dist', 'web');
 const store = new GameStore();
 const games = new Map<string, Game>(); // 本次进程里创建的对局
 
-// 进程重启后，之前没跑完的对局和赛后交流已无法继续，收尾
+// 上次停掉服务时没打完的对局标记为中断（可以继续），没跑完的赛后交流收尾
 Game.recoverInterrupted(store);
 
 function recordSummary(r: GameRecord): GameSummary {
@@ -253,9 +253,22 @@ async function startChat(req: IncomingMessage, res: ServerResponse, id: string):
   json(res, 200, { ok: true });
 }
 
-// 调试相关的操作：全 AI 对局谁都可以，有人类的对局需要玩家凭证
+// 继续对局和调试相关的操作：全 AI 对局谁都可以，有人类的对局需要玩家凭证
 function canControl(game: Game, token: string | undefined): boolean {
   return !game.hasHumans || (!!token && game.seatForToken(token) !== null);
+}
+
+// 继续一局因为服务停掉而中断的对局
+async function resumeGame(req: IncomingMessage, res: ServerResponse, id: string): Promise<void> {
+  const game = loadGame(id);
+  if (!game) return json(res, 404, { error: '对局不存在' });
+  const body = await readBody<{ token?: string }>(req);
+  if (!canControl(game, body.token)) return json(res, 403, { error: '只有参与这局的玩家可以继续对局' });
+  if (game.record.status !== 'interrupted') return json(res, 409, { error: '这局没有中断，不需要继续' });
+  const busy = runningGame();
+  if (busy) return json(res, 409, { error: '已有一局正在进行，结束后再继续这一局', id: busy.id });
+  void game.resume();
+  json(res, 200, { ok: true });
 }
 
 // 开关调试模式。开了以后本局所有人都能看到全部身份和 AI 的思考
@@ -338,12 +351,13 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
   const del = /^\/api\/games\/([\w-]+)$/.exec(path);
   if (del && req.method === 'DELETE') return deleteGame(res, del[1]);
 
-  const m = /^\/api\/games\/([\w-]+)\/(stream|act|stop|postgame|chat|debug|pause|ask)$/.exec(path);
+  const m = /^\/api\/games\/([\w-]+)\/(stream|act|stop|resume|postgame|chat|debug|pause|ask)$/.exec(path);
   if (m) {
     const [, id, op] = m;
     if (op === 'stream' && req.method === 'GET') return stream(req, res, id, url.searchParams.get('token'));
     if (op === 'act' && req.method === 'POST') return act(req, res, id);
     if (op === 'stop' && req.method === 'POST') return stop(req, res, id);
+    if (op === 'resume' && req.method === 'POST') return resumeGame(req, res, id);
     if (op === 'postgame' && req.method === 'POST') return startPostgame(req, res, id);
     if (op === 'chat' && req.method === 'POST') return startChat(req, res, id);
     if (op === 'debug' && req.method === 'POST') return setDebug(req, res, id);

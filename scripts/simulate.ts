@@ -1,5 +1,5 @@
 // 不调用模型，用 8 个脚本"人类"随机行动跑完整局，检查状态机、身份分配和信息可见性
-import { appendFileSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PRESETS, buildSetup } from '../shared/setup.ts';
@@ -7,6 +7,8 @@ import { ROLE_TEAM, seesEverything, type ActionSubmission, type GameEvent, type 
 import { deriveBoard } from '../web/derive.ts';
 import { Game } from '../server/game/engine.ts';
 import { AI_NAMES } from '../server/ai/names.ts';
+import { AIPlayer } from '../server/ai/player.ts';
+import { renderEvent } from '../server/ai/prompts.ts';
 import { AI_AVATARS, isAvatarId } from '../shared/avatars.ts';
 
 // 每个 AI 名字都有自己的头像，并且不重复
@@ -72,10 +74,8 @@ async function simulate(players: number, presetName: string, prefs: RolePreferen
       if (declare) {
         const other = humanSeats.find((s) => s !== r.seat && game.pendingRequestFor(s));
         if (other && !game.submitHuman(other, { action: 'assassinate', target: r.seat })) throw new Error('non-assassin assassinated early');
-        if (!game.submitHuman(r.seat, { action: 'assassinate', target: r.seat })) throw new Error('assassin targeted self');
         declarer = r.seat;
-        const target = pick(humanSeats.filter((s) => s !== r.seat));
-        const err = game.submitHuman(r.seat, { action: 'assassinate', target, ...(Math.random() < 0.5 ? { speech: '就是你' } : {}) });
+        const err = game.submitHuman(r.seat, { action: 'assassinate' });
         if (err) throw new Error(`early assassination rejected: ${err}`);
         return;
       }
@@ -89,17 +89,18 @@ async function simulate(players: number, presetName: string, prefs: RolePreferen
 
   await game.run();
 
-  // 提前刺杀：只亮明刺客，没有组队、投票、任务结果和刺杀讨论，直接结算
+  // 提前刺杀：没有后续的组队、投票和任务结果，直接进入刺杀阶段：邪恶方全部亮明身份、依次讨论，再由刺客选目标
   if (declarer !== null) {
     const start = game.events.findIndex((e) => e.type === 'assassination_start');
     const e = game.events[start];
-    if (e?.type !== 'assassination_start' || e.declaredBy !== declarer || e.evil.length !== 1) throw new Error('early assassination did not start');
+    const evil = Object.values(roles).filter((r) => ROLE_TEAM[r] === 'evil').length;
+    if (e?.type !== 'assassination_start' || e.declaredBy !== declarer || e.evil.length !== evil) throw new Error('early assassination did not start');
     const after = game.events.slice(start);
     const types = after.map((x) => x.type);
     if (types.some((t) => t === 'round_start' || t === 'team_vote' || t === 'mission_result' || t === 'team_proposed')) {
       throw new Error(`game continued after early assassination: ${types.join(',')}`);
     }
-    if (after.some((x) => x.type === 'speech' && x.kind === 'assassin_discuss')) throw new Error('early assassination had a discussion');
+    if (after.filter((x) => x.type === 'speech' && x.kind === 'assassin_discuss').length !== evil) throw new Error('early assassination discussion wrong');
     const over = after.find((x) => x.type === 'game_over');
     if (!types.includes('assassination') || over?.type !== 'game_over' || !over.reason.startsWith('提前刺杀')) {
       throw new Error('early assassination did not finish');
@@ -223,3 +224,132 @@ try {
 }
 
 console.log('visibility ok');
+
+// 服务中途停掉再继续：AI 用随机行动代替模型。对局进行到随机的时刻，把磁盘上的记录原样拷出来（进程那一刻被杀掉的话，
+// 留下的就是这些），从拷贝继续打完；继续之后也可能再次中断。检查已经发生的事情不变、没有重做、AI 没有漏看或重复看到事件
+{
+  type Prompts = Record<number, string[]>;
+  interface Snapshot { store: GameStore; id: string; answered: Prompts; inflight: number[] }
+  const AGAIN = '（上一次请求意外中断，请重新提交。）';
+  const root = mkdtempSync(join(tmpdir(), 'aivalon-sim-')); // 每次中断拷一份，跑完一起删
+  let game: Game;
+  let answered: Prompts = {}; // 座位 -> 这个 AI 答完的提示词（相当于它的会话记录）
+  let inflight = new Set<number>(); // 正在思考的 AI
+  let speeches = 0;
+  const say = () => `第 ${++speeches} 条发言`;
+  const isAssassin = (seat: number) => game.record.roles[seat] === 'assassin';
+
+  AIPlayer.prototype.act = async function (prompt, action) {
+    const { seat } = this;
+    const [self, mine] = [game, answered];
+    inflight.add(seat);
+    await new Promise((r) => setTimeout(r, Math.random() * 4));
+    if (self === game) inflight.delete(seat);
+    (mine[seat] ??= []).push(prompt);
+    const { roles, players } = self.record;
+    const seats = players.map((p) => p.seat);
+    const size = Number([...prompt.matchAll(/(\d+) 人(?:的队伍|）)/g)].at(-1)?.[1]);
+    const team = [...seats].sort(() => Math.random() - 0.5).slice(0, size);
+    const output: ActionSubmission =
+      isAssassin(seat) && !['evil_discuss', 'assassinate'].includes(action) && Math.random() < 0.05
+        ? { action: 'assassinate' }
+        : {
+            action,
+            speech: say(),
+            team,
+            vote: Math.random() < 0.6 ? 'approve' : 'reject',
+            mission_card: ROLE_TEAM[roles[seat]] === 'evil' && Math.random() < 0.4 ? 'fail' : 'success',
+            target: pick(seats.filter((s) => ROLE_TEAM[roles[s]] === 'good')),
+          };
+    return { output, thinking: '', sessionCostUsd: 0, durationMs: 0, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
+  };
+
+  const run = async (from: Snapshot | null, players: number, humans: number, snapshots: Snapshot[]): Promise<void> => {
+    const at = from?.store ?? new GameStore(mkdtempSync(join(root, 'run-')));
+    if (from) Game.recoverInterrupted(at);
+    game = from
+      ? Game.load(at, from.id)!
+      : Game.create(at, { humans: randoms(humans).map((role, i) => ({ name: `玩家${i + 1}`, role })), setup: buildSetup(PRESETS[players][0].options) });
+    answered = from?.answered ?? {};
+    inflight = new Set();
+    const g = game;
+    const mine = answered;
+    const before = JSON.stringify(g.events);
+    const count = Object.fromEntries(g.record.players.map((p) => [p.seat, mine[p.seat]?.length ?? 0]));
+    if (from && g.record.status !== 'interrupted') throw new Error(`status after restart: ${g.record.status}`);
+
+    g.bus.on('message', (msg: StreamMessage) => {
+      // 提前刺杀之后的阶段很短，多拷几份才覆盖得到
+      if (Math.random() < (g.record.earlySeat === undefined ? 0.02 : 0.3)) {
+        setTimeout(() => {
+          if (game !== g || g.record.status !== 'running') return;
+          const copy = mkdtempSync(join(root, 'cut-'));
+          cpSync(join((at as unknown as { dir: string }).dir, g.id), join(copy, g.id), { recursive: true });
+          snapshots.push({ store: new GameStore(copy), id: g.id, answered: structuredClone(mine), inflight: [...inflight] });
+        }, Math.random() * 4);
+      }
+      if (msg.kind !== 'request') return;
+      const r = msg.request;
+      setTimeout(() => {
+        if (g.pendingRequestFor(r.seat)?.id !== r.id) return; // 刺客提前刺杀，请求已经取消
+        const out: ActionSubmission = r.canAssassinate && Math.random() < 0.05 ? { action: 'assassinate' } : answer(r, players);
+        const err = g.submitHuman(r.seat, out.speech ? { ...out, speech: say() } : out);
+        if (err) throw new Error(`rejected valid answer: ${err}`);
+      }, Math.random() * 4);
+    });
+    // 已经发起提前刺杀、还没进入刺杀阶段：当时正在思考的结果作废，继续后不会再问
+    const voided = g.record.earlySeat !== undefined && !g.events.some((e) => e.type === 'assassination_start');
+    await (from ? g.resume() : g.run());
+
+    if (g.record.status !== 'finished') throw new Error(`game ended as ${g.record.status}`);
+    if (JSON.stringify(g.events.slice(0, JSON.parse(before).length)) !== before) throw new Error('resume changed past events');
+    if (g.events.some((e, i) => e.seq !== i + 1)) throw new Error('event seq not contiguous');
+    if (JSON.stringify(at.loadEvents(g.id)) !== JSON.stringify(g.events)) throw new Error('events on disk differ');
+    const steps = (seat: number) =>
+      g.events.filter(
+        (e) =>
+          (e.type === 'speech' && e.seat === seat && ['propose', 'discuss', 'assassin_discuss'].includes(e.kind)) ||
+          (e.type === 'team_proposed' && e.final && e.leader === seat) ||
+          e.type === 'team_vote' ||
+          (e.type === 'mission_cards' && seat in e.cards) ||
+          (e.type === 'assassination' && e.assassin === seat),
+      ).length;
+    for (const p of g.record.players.filter((x) => x.kind === 'ai')) {
+      const prompts = mine[p.seat] ?? [];
+      // 每一步只做一次（提前刺杀会让正在进行的一步作废，多做一次是正常的）
+      const extra = prompts.length - steps(p.seat);
+      if (extra !== 0 && !(extra === 1 && g.record.earlySeat !== undefined)) throw new Error(`seat ${p.seat} acted ${extra} extra times`);
+      // 中断时正在思考的 AI 会被告知重新提交，其他人不会
+      const again = prompts.slice(count[p.seat]).filter((t) => t.includes(AGAIN)).length;
+      if (again !== (from && !voided && from.inflight.includes(p.seat) ? 1 : 0)) throw new Error(`seat ${p.seat} was told to resubmit ${again} times`);
+      // 它能看到的每条事件，按顺序正好出现一次
+      const text = prompts.join('\n\n');
+      const lines = g.events
+        .filter((e) => e.seq <= g.record.cursors![p.seat] && messageVisible({ kind: 'event', event: e }, { kind: 'player', seat: p.seat }))
+        .map((e) => renderEvent(e, { viewer: p.seat, players: g.record.players }))
+        .filter((t): t is string => t !== null);
+      let pos = 0;
+      for (const line of lines) {
+        const found = text.indexOf(line, pos);
+        if (found < 0) throw new Error(`seat ${p.seat} missed: ${line}`);
+        if (text.split(line).length - 1 !== lines.filter((l) => l === line).length) throw new Error(`seat ${p.seat} saw twice: ${line}`);
+        pos = found + line.length;
+      }
+    }
+  };
+
+  let resumed = 0;
+  let early = 0; // 其中中断前已经发起提前刺杀的
+  for (const [players, humans] of [[8, 1], [10, 1], [8, 0], [10, 2]]) {
+    const snapshots: Snapshot[] = [];
+    await run(null, players, humans, snapshots);
+    for (let i = 0; i < 25 && snapshots.length; i++) {
+      const next = snapshots.splice(Math.floor(Math.random() * snapshots.length), 1)[0];
+      if (next.store.loadRecord(next.id)!.earlySeat !== undefined) early++;
+      await run(next, players, humans, snapshots);
+      resumed++;
+    }
+  }
+  rmSync(root, { recursive: true });
+  console.log(`resume ok: ${resumed} interruptions, ${early} after an early assassination`);
+}

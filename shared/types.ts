@@ -121,7 +121,8 @@ export type ActionType =
   | 'reflect'
   | 'chat';
 
-export type GameStatus = 'running' | 'finished' | 'aborted' | 'error';
+// interrupted：没打完时服务停了，可以从断点继续
+export type GameStatus = 'running' | 'interrupted' | 'finished' | 'aborted' | 'error';
 
 // 赛后交流的状态：还没开始 / 进行中（一轮发言或一次单独对话） / 已结束（可以再开）
 export type PostgameStatus = 'none' | 'running' | 'done';

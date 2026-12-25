@@ -37,7 +37,7 @@ interface Props {
   created: { id: string; seats: SavedSeat[] } | null; // 刚创建的多人对局，需要展示各自的链接
 }
 
-const STATUS_LABEL = { running: '进行中', finished: '已结束', aborted: '已中止', error: '出错' } as const;
+const STATUS_LABEL = { running: '进行中', interrupted: '已中断 · 可继续', finished: '已结束', aborted: '已中止', error: '出错' } as const;
 
 // 大厅表单记在本机浏览器里，下次打开沿用
 const FORM_KEY = 'aivalon.lobbyForm';

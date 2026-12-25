@@ -182,6 +182,10 @@ textarea {
   color: var(--ok);
   border-color: rgba(76, 195, 138, 0.4);
 }
+.pill.interrupted {
+  color: var(--gold);
+  border-color: rgba(214, 178, 94, 0.4);
+}
 .pill.error {
   color: var(--evil);
   border-color: rgba(239, 90, 90, 0.4);
@@ -2009,6 +2013,10 @@ button.early-cancel {
 .notice.paused-notice {
   color: var(--evil);
   background: var(--evil-soft);
+}
+.notice.interrupted-notice {
+  color: var(--gold);
+  background: var(--gold-soft);
 }
 /* 裁判和 AI 的问答：紫色虚线框，和游戏里的发言区分开 */
 .debug-card {

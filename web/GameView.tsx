@@ -16,6 +16,7 @@ import { VOICE_RATES, useCaughtUpValue, usePlayback, useVoiceRate } from './voic
 
 const STATUS_LABEL: Record<GameStatus, string> = {
   running: '进行中',
+  interrupted: '已中断',
   finished: '已结束',
   aborted: '已中止',
   error: '出错',
@@ -112,9 +113,27 @@ export function GameView({ gameId, token, onBack, onCreated }: Props) {
       setRestarting(false);
     }
   };
+  // 没打完时服务停了的对局，可以从断点接着打
+  const [resuming, setResuming] = useState(false);
+  const interrupted = summary?.status === 'interrupted';
+  const resume = async () => {
+    setResuming(true);
+    try {
+      await api.resume(gameId, token ?? undefined);
+    } catch (e) {
+      alert(e instanceof Error ? e.message : String(e));
+    } finally {
+      setResuming(false);
+    }
+  };
+  const resumeButton = interrupted && (isSpectator || !!token) && (
+    <button className="primary" disabled={resuming} onClick={resume} title="从中断的地方接着打，已经完成的步骤不会重来">
+      {resuming ? '恢复中…' : '继续对局'}
+    </button>
+  );
   const postgameRunning = summary?.postgame === 'running';
   const playAgainButton = summary && summary.status !== 'running' && !postgameRunning && (
-    <button className="primary" disabled={restarting} onClick={playAgain}>
+    <button className={interrupted ? undefined : 'primary'} disabled={restarting} onClick={playAgain}>
       {restarting ? '创建中…' : humanNames.length > 1 ? '再来一局（生成新链接）' : '再来一局'}
     </button>
   );
@@ -260,12 +279,14 @@ export function GameView({ gameId, token, onBack, onCreated }: Props) {
             结束赛后交流
           </button>
         )}
+        {resumeButton}
         {postgameButton}
         {chatButton}
         {playAgainButton}
       </header>
 
       {state.error && <div className="notice">{state.error}</div>}
+      {resumeButton && <div className="notice interrupted-notice">服务中途停过，这局还没打完。点"继续对局"从断点接着打。</div>}
       {debug && paused && liveBusy && (
         <div className="notice paused-notice">已暂停：已经开始的 AI 调用会完成，之后不再发起新的调用。取消勾选"暂停"后继续。</div>
       )}
@@ -335,8 +356,9 @@ export function GameView({ gameId, token, onBack, onCreated }: Props) {
               readingSeq={voiceOn ? voice.reading : null}
               speakingSeat={voiceOn ? voice.speakingSeat : null}
             >
-              {(postgameButton || chatButton || playAgainButton) && (
+              {(resumeButton || postgameButton || chatButton || playAgainButton) && (
                 <div className="play-again">
+                  {resumeButton}
                   {postgameButton}
                   {chatButton}
                   {playAgainButton}
