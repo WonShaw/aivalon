@@ -242,9 +242,9 @@ export function GameView({ gameId, token, onBack, onCreated }: Props) {
                 </select>
                 {!voice.hasChinese && <span className="muted">未找到中文语音</span>}
                 {voice.blocked && <span className="warn">点击页面任意处开始朗读</span>}
-                {voice.pending > 0 && (
-                  <button className="link" onClick={voice.skipToLatest} title="跳过积压的内容，只读最新一条">
-                    落后 {voice.pending} 条 · 跳到最新
+                {(voice.pending > 0 || voice.reading !== null) && (
+                  <button className="link" onClick={voice.skipToLatest} title="不读完了，直接显示到最新">
+                    {voice.pending > 0 ? `落后 ${voice.pending} 条 · 跳到最新` : '跳过这条'}
                   </button>
                 )}
               </>

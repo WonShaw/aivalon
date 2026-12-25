@@ -131,12 +131,16 @@ export function narrate(e: GameEvent, players: PlayerInfo[], mySeat: number | nu
 
 const GAP_MS = 300; // 两条朗读之间的停顿
 const RECENT_MS = 30_000; // 打开页面时，这么久以内发生的事件也会朗读
+const PAUSE_MS = 150; // 停下一段以后，隔这么久再读下一段
+const SILENCE_MS = 5000; // 语音引擎这么久没有任何回应，就当它卡住了
+const MAX_FAILURES = 3; // 连续这么多次读不出来，就不读这条了
 
 // 只负责把一段段文字读出来
 class Speaker {
   private current: { chunks: Segment[]; resolve: () => void } | null = null;
   private utterance: SpeechSynthesisUtterance | null = null; // 保留引用，否则 Chrome 可能回收它导致 onend 不触发
-  private watchdog: ReturnType<typeof setTimeout> | undefined;
+  private timer: ReturnType<typeof setTimeout> | undefined; // 正在读时等引擎回应，两段之间等着读下一段
+  private failures = 0; // 连续几次没能开始读
   private voiceCache: SpeechSynthesisVoice[] | null = null;
   blocked = false;
   speakingSeat: number | null = null; // 正在读的这一段属于哪个座位
@@ -181,7 +185,7 @@ class Speaker {
     this.current = null;
     this.utterance = null;
     this.setSpeakingSeat(null);
-    clearTimeout(this.watchdog);
+    clearTimeout(this.timer);
     if (this.supported) speechSynthesis.cancel();
     cur?.resolve();
   }
@@ -249,20 +253,47 @@ class Speaker {
     u.pitch = i < 0 ? 1 : SEAT_PITCH[i];
     u.rate = Math.min(4, this.rate * (i < 0 ? 1 : SEAT_RATE[i]));
 
+    // Chrome 在 macOS 上读完一段马上换个声音读下一段，偶尔会卡死：不出声，也不触发任何事件，之后排进去的也都读不出来。
+    // 隔一小会儿再读就不会
+    const next = () => {
+      this.utterance = null;
+      clearTimeout(this.timer);
+      this.timer = setTimeout(() => this.speakNext(), PAUSE_MS);
+    };
     const advance = () => {
       if (this.utterance !== u) return;
-      this.utterance = null;
-      clearTimeout(this.watchdog);
       cur.chunks.shift();
-      if (this.current === cur) this.speakNext();
+      next();
     };
+    // 万一还是卡住了，只有 cancel 能清掉。没开始读的就重读，连着几次都读不出来就不读这条了；读到一半的跳过这段。
+    // 画面要等读完才继续，不能一直等着
+    let started = false;
+    const stuck = () => {
+      if (this.utterance !== u) return;
+      if (started) cur.chunks.shift();
+      else if (++this.failures >= MAX_FAILURES) cur.chunks = [];
+      next();
+      speechSynthesis.cancel();
+    };
+    const expectWithin = (ms: number) => {
+      if (this.utterance !== u) return;
+      clearTimeout(this.timer);
+      this.timer = setTimeout(stuck, ms);
+    };
+    u.onstart = () => {
+      started = true;
+      this.failures = 0;
+      // 有的声音不报告读到了哪里，只能按字数估计最多要读多久
+      expectWithin(SILENCE_MS + (chunk.text.length / (3 * u.rate)) * 1000);
+    };
+    u.onboundary = () => expectWithin(SILENCE_MS);
     u.onend = advance;
     u.onerror = (ev) => {
       if (this.utterance !== u) return;
       if (ev.error === 'not-allowed') {
         // 页面还没有过用户交互，等用户点一下再从这一段继续
         this.utterance = null;
-        clearTimeout(this.watchdog);
+        clearTimeout(this.timer);
         this.blocked = true;
         this.onChange();
         return;
@@ -270,9 +301,7 @@ class Speaker {
       advance();
     };
     this.utterance = u;
-    // 浏览器偶尔不触发 onend，超过正常时长很多还没结束就跳过这段，免得显示卡住
-    clearTimeout(this.watchdog);
-    this.watchdog = setTimeout(advance, 8000 + (chunk.text.length / (3 * u.rate)) * 1000);
+    expectWithin(SILENCE_MS);
     speechSynthesis.resume(); // Chrome 偶尔会停在暂停状态
     speechSynthesis.speak(u);
   }
